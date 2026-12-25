@@ -1,4 +1,4 @@
-name: CS16 GT client bridge (Win32) – Export repair v6
+name: CS16 GT client bridge (Win32) – export directory v7
 
 on:
   workflow_dispatch:
@@ -53,10 +53,10 @@ jobs:
         run: |
           $diag = Join-Path $env:RUNNER_TEMP 'gt-client-bridge-diagnostics'
           New-Item -ItemType Directory -Force -Path $diag | Out-Null
-          $bundle = Join-Path $env:GITHUB_WORKSPACE 'CS16_CS2_Stage8_GTClientBridge.zip'
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'CS16_CS2_Stage8_GTClientBridge_v7.zip'
           if (-not (Test-Path $bundle)) {
             'Missing repository-root file: CS16_CS2_Stage8_GTClientBridge.zip' | Set-Content -Encoding UTF8 (Join-Path $diag 'PACKAGE_LAYOUT.txt')
-            throw 'CS16_CS2_Stage8_GTClientBridge.zip is missing from repository root.'
+            throw 'CS16_CS2_Stage8_GTClientBridge_v7.zip is missing from repository root.'
           }
 
           $dest = Join-Path $env:RUNNER_TEMP 'cs16-stage8-bridge'
@@ -75,7 +75,7 @@ jobs:
           # B) an outer release ZIP that contains the real bridge ZIP as a nested ZIP.
           $bridgeRoot = Find-BridgeRoot $dest
           if (-not $bridgeRoot) {
-            $nestedArchives = @(Get-ChildItem -LiteralPath $dest -Filter 'CS16_CS2_Stage8_GTClientBridge.zip' -File -Recurse -ErrorAction SilentlyContinue)
+            $nestedArchives = @(Get-ChildItem -LiteralPath $dest -Filter 'CS16_CS2_Stage8_GTClientBridge_v7.zip' -File -Recurse -ErrorAction SilentlyContinue)
             $index = 0
             foreach ($nested in $nestedArchives) {
               $index++
@@ -171,9 +171,13 @@ jobs:
           $headers | Set-Content -Encoding UTF8 (Join-Path $diag 'dumpbin_headers.txt')
           if ($headers -notmatch '14C machine \(x86\)') { throw 'The bridge is not PE32/x86.' }
 
-          $dump = & $env:DUMPBIN_PATH /nologo /exports $dll
-          if ($LASTEXITCODE -ne 0) { throw 'dumpbin /exports failed for bridge DLL.' }
+          $dump = & $env:DUMPBIN_PATH /nologo /exports $dll 2>&1
+          $dumpExit = $LASTEXITCODE
           $dump | Set-Content -Encoding UTF8 (Join-Path $diag 'dumpbin_exports.txt')
+          if ($dumpExit -ne 0) {
+            @("dumpbin /exports exit code: $dumpExit", 'Captured output:', ($dump | Out-String)) | Set-Content -Encoding UTF8 (Join-Path $diag 'DUMPBIN_EXPORT_ERROR.txt')
+            throw "dumpbin /exports failed for bridge DLL (exit code $dumpExit). Inspect DUMPBIN_EXPORT_ERROR.txt."
+          }
 
           # DUMPBIN displays the named-export table alphabetically, not in ordinal order.
           # Its Hint column is hexadecimal (A-F occur), so use a hex-aware parser.
@@ -194,7 +198,7 @@ jobs:
 
           $expected = @(Get-Content (Join-Path $env:BRIDGE_ROOT 'proxy/gt_client_exports.txt'))
           $report = New-Object System.Collections.Generic.List[string]
-          $report.Add('CS16 GT client bridge export audit v3')
+          $report.Add('CS16 GT client bridge export audit v7')
           $report.Add("Parsed named exports: $($actualByOrdinal.Count)")
           $report.Add("Expected named exports: $($expected.Count)")
           $mismatches = New-Object System.Collections.Generic.List[string]
@@ -258,7 +262,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: gt-client-bridge-x86-preview
+          name: gt-client-bridge-x86-preview-v7
           path: ${{ runner.temp }}/gt-client-bridge-artifact/**
           if-no-files-found: error
           retention-days: 14
