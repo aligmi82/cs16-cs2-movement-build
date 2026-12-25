@@ -1,4 +1,4 @@
-name: CS16 GT client bridge (Win32)
+name: CS16 GT client bridge (Win32) – Export repair v6
 
 on:
   workflow_dispatch:
@@ -16,6 +16,11 @@ jobs:
 
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
+
+      - name: Set up Python for PE export-name repair
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Locate MSVC dumpbin for x86 verification
         shell: pwsh
@@ -139,6 +144,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dll = Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll'
           if (-not (Test-Path $dll)) { throw 'Bridge DLL was not generated.' }
+
+      - name: Repair exact decorated export names from original GT PE table
+        shell: pwsh
+        run: |
+          $dll = Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll'
+          $original = Join-Path $env:BRIDGE_ROOT 'input/client_gt.dll'
+          $patcher = Join-Path $env:BRIDGE_ROOT 'proxy/tools/patch_export_names.py'
+          if (-not (Test-Path $patcher)) { throw "PE export-name repair tool missing: $patcher" }
+          if (-not (Test-Path $dll) -or -not (Test-Path $original)) { throw 'Bridge DLL or original GT client is missing before PE export repair.' }
+          & python $patcher --bridge $dll --original $original
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify PE32 and exact GT export names by ordinal
         id: export_audit
