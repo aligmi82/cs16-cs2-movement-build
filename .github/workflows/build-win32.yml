@@ -1,0 +1,183 @@
+name: CS16 CS2-inspired Win32 build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  client-win32:
+    name: Build ClientDLL (Win32)
+    runs-on: windows-2025
+    steps:
+      - name: Checkout wrapper repository
+        uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Reassemble and extract source workspace
+        shell: pwsh
+        run: |
+          $parts = @(Get-ChildItem -Path $env:GITHUB_WORKSPACE -File | Where-Object { $_.Name -match '^CS16_CS2_Stage5_Win32_Workspace\.zip\.part\d{3}$' } | Sort-Object Name)
+          if ($parts.Count -lt 2) { throw "Expected split source archive parts in repository root; found $($parts.Count)." }
+          $archive = Join-Path $env:RUNNER_TEMP 'CS16_CS2_Stage5_Win32_Workspace.zip'
+          $output = [IO.File]::Open($archive, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+          try {
+            foreach ($part in $parts) {
+              $input = [IO.File]::OpenRead($part.FullName)
+              try { $input.CopyTo($output) } finally { $input.Dispose() }
+            }
+          } finally { $output.Dispose() }
+          $actualHash = (Get-FileHash -Algorithm SHA256 $archive).Hash
+          $expectedHash = 'F10FF694E46071953AD5F50AE62D0DB007D20FE6DEF7F204E14F042643205E48'
+          if ($actualHash -ne $expectedHash) { throw 'Reassembled source ZIP SHA256 mismatch.' }
+          $dest = Join-Path $env:RUNNER_TEMP 'cs16-stage5-client'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+          $root = Join-Path $dest 'CS16_CS2_Stage5_Win32_Workspace'
+          if (-not (Test-Path (Join-Path $root 'client/cs16cldll.sln'))) { throw 'Client solution missing in source archive.' }
+          "CS16_ROOT=$root" >> $env:GITHUB_ENV
+
+      - name: Build ClientDLL x86
+        shell: pwsh
+        run: |
+          $root = $env:CS16_ROOT
+          Push-Location (Join-Path $root 'client')
+          try {
+            msbuild .\cs16cldll.sln /m /nologo /v:minimal /p:Configuration=Release /p:Platform=x86 /p:PreferredToolArchitecture=x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+
+      - name: Verify client PE32 and GoldSrc exports
+        shell: pwsh
+        run: |
+          $root = $env:CS16_ROOT
+          Push-Location (Join-Path $root 'client')
+          try {
+            $dll = '.\build\Release\client.dll'
+            if (-not (Test-Path $dll)) { throw "ClientDLL was not produced: $dll" }
+            & .\scripts\verify-client.ps1 -Path $dll
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+
+      - name: Build and run client unit tests
+        shell: pwsh
+        run: |
+          $root = $env:CS16_ROOT
+          Push-Location (Join-Path $root 'client')
+          try {
+            msbuild .\tests\client_tests.vcxproj /m /nologo /v:minimal /p:Configuration=Release /p:Platform=Win32 /p:PreferredToolArchitecture=x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $testExe = '.\build\tests\client_tests.exe'
+            if (-not (Test-Path $testExe)) { throw "Client unit-test executable missing: $testExe" }
+            & $testExe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+
+      - name: Stage client preview artifact
+        shell: pwsh
+        run: |
+          $root = $env:CS16_ROOT
+          $dll = Join-Path $root 'client/build/Release/client.dll'
+          $stage = Join-Path $env:RUNNER_TEMP 'client-artifact'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath $dll -Destination $stage
+          $resources = Join-Path $root 'client/build/Release/resource'
+          if (Test-Path $resources) { Copy-Item -LiteralPath $resources -Destination (Join-Path $stage 'resource') -Recurse -Force }
+          @'
+          PREVIEW BUILD ONLY — DO NOT INSTALL OVER YOUR GT CLIENT YET.
+          This build comes from the Steam GoldSrc replacement client source.
+          That source exports the standard 44 GoldSrc client entry points.
+          The user's original GT client.dll was measured with 87 exports,
+          including 43 extra exports. Compatibility with those GT-specific
+          entry points and runtime behaviour is not established.
+          Test only in a copied game folder and use -insecure during local tests.
+          '@ | Set-Content -Encoding UTF8 (Join-Path $stage 'COMPATIBILITY_WARNING.txt')
+          (Get-FileHash -Algorithm SHA256 $dll | Format-List | Out-String) | Set-Content (Join-Path $stage 'SHA256.txt')
+
+      - name: Upload client artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-win32-preview
+          path: ${{ runner.temp }}/client-artifact/**
+          if-no-files-found: error
+          retention-days: 7
+
+  server-win32:
+    name: Build GameDLL (Win32)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout wrapper repository
+        uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Reassemble and extract source workspace
+        shell: pwsh
+        run: |
+          $parts = @(Get-ChildItem -Path $env:GITHUB_WORKSPACE -File | Where-Object { $_.Name -match '^CS16_CS2_Stage5_Win32_Workspace\.zip\.part\d{3}$' } | Sort-Object Name)
+          if ($parts.Count -lt 2) { throw "Expected split source archive parts in repository root; found $($parts.Count)." }
+          $archive = Join-Path $env:RUNNER_TEMP 'CS16_CS2_Stage5_Win32_Workspace.zip'
+          $output = [IO.File]::Open($archive, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+          try {
+            foreach ($part in $parts) {
+              $input = [IO.File]::OpenRead($part.FullName)
+              try { $input.CopyTo($output) } finally { $input.Dispose() }
+            }
+          } finally { $output.Dispose() }
+          $actualHash = (Get-FileHash -Algorithm SHA256 $archive).Hash
+          $expectedHash = 'F10FF694E46071953AD5F50AE62D0DB007D20FE6DEF7F204E14F042643205E48'
+          if ($actualHash -ne $expectedHash) { throw 'Reassembled source ZIP SHA256 mismatch.' }
+          $dest = Join-Path $env:RUNNER_TEMP 'cs16-stage5-server'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+          $root = Join-Path $dest 'CS16_CS2_Stage5_Win32_Workspace'
+          if (-not (Test-Path (Join-Path $root 'server/msvc/ReGameDLL.sln'))) { throw 'ReGameDLL solution missing in source archive.' }
+          "CS16_ROOT=$root" >> $env:GITHUB_ENV
+
+      - name: Build ReGameDLL GameDLL x86
+        shell: pwsh
+        run: |
+          $root = $env:CS16_ROOT
+          Push-Location (Join-Path $root 'server')
+          try {
+            msbuild .\msvc\ReGameDLL.sln /m /nologo /v:minimal /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143 /p:XPDeprecationWarning=false
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+
+      - name: Verify GameDLL PE32 and required exports
+        shell: pwsh
+        run: |
+          $root = $env:CS16_ROOT
+          $dll = Join-Path $root 'server/msvc/Release/mp.dll'
+          if (-not (Test-Path $dll)) { throw "GameDLL was not produced: $dll" }
+          & (Join-Path $root 'tools/verify-server.ps1') -Path $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage server preview artifact
+        shell: pwsh
+        run: |
+          $root = $env:CS16_ROOT
+          $dll = Join-Path $root 'server/msvc/Release/mp.dll'
+          $stage = Join-Path $env:RUNNER_TEMP 'server-artifact'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath $dll -Destination $stage
+          @'
+          PREVIEW BUILD ONLY — DO NOT INSTALL OVER YOUR GT mp.dll YET.
+          This is a ReGameDLL replacement GameDLL. It is not the original
+          Counter-Strike GT GameDLL. Plugin compatibility and GT-specific
+          runtime compatibility have not been demonstrated. Test only in a
+          copied game/server folder.
+          '@ | Set-Content -Encoding UTF8 (Join-Path $stage 'COMPATIBILITY_WARNING.txt')
+          (Get-FileHash -Algorithm SHA256 $dll | Format-List | Out-String) | Set-Content (Join-Path $stage 'SHA256.txt')
+
+      - name: Upload GameDLL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mp-win32-preview
+          path: ${{ runner.temp }}/server-artifact/**
+          if-no-files-found: error
+          retention-days: 7
