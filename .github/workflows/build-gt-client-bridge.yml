@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build-gt-client-bridge:
-    name: Build ABI-preserving GT client bridge (x86)
+    name: Build and diagnose ABI-preserving GT client bridge (x86)
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -17,9 +17,14 @@ jobs:
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
 
-      # Do not run `dumpbin /?` as a probe: some MSVC toolset builds return a
-      # non-zero exit code for the help switch even when the executable works.
-      # The real PE inspection below is the actual execution test.
+      - name: Initialize diagnostic state
+        shell: pwsh
+        run: |
+          "EXPORT_AUDIT_OK=false" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $diag = Join-Path $env:RUNNER_TEMP 'gt-client-bridge-diagnostics'
+          New-Item -ItemType Directory -Force -Path $diag | Out-Null
+          "DIAG_DIR=$diag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Locate MSVC dumpbin for x86 verification
         shell: pwsh
         run: |
@@ -29,12 +34,9 @@ jobs:
           )
           $vswhere = $vswhereCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $vswhere) { throw 'vswhere.exe was not found on the hosted Windows runner.' }
-
           $vsInstall = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
           if (-not $vsInstall) { throw 'No Visual Studio installation with MSVC x86/x64 tools was found.' }
-
           $msvcRoot = Join-Path $vsInstall 'VC/Tools/MSVC'
-          if (-not (Test-Path $msvcRoot)) { throw "MSVC tools directory not found: $msvcRoot" }
           $toolsets = Get-ChildItem -LiteralPath $msvcRoot -Directory | Sort-Object Name -Descending
           $dumpbinCandidates = @()
           foreach ($toolset in $toolsets) {
@@ -58,13 +60,12 @@ jobs:
           $original = Join-Path $bridgeRoot 'input/client_gt.dll'
           if (-not (Test-Path $original)) { throw 'Original GT client input missing from Stage 8 package.' }
           $headers = (& $env:DUMPBIN_PATH /nologo /headers $original | Out-String)
-          $dumpExit = $LASTEXITCODE
-          if ($dumpExit -ne 0) { throw "dumpbin /headers failed for original client (exit code $dumpExit)." }
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin /headers failed for original client.' }
           if ($headers -notmatch '14C machine \(x86\)') { throw 'Original GT client input is not a 32-bit x86 PE DLL.' }
           $originalHash = (Get-FileHash -Algorithm SHA256 $original).Hash
           $expectedOriginalHash = '733D4B48A64991D2CD2A60C20D99F72B6533CC401C47F97CC0E6073BD482B6DC'
           if ($originalHash -ne $expectedOriginalHash) { throw 'Original GT client hash mismatch.' }
-          "BRIDGE_ROOT=$bridgeRoot" >> $env:GITHUB_ENV
+          "BRIDGE_ROOT=$bridgeRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Reassemble and verify the Stage 7 source headers
         shell: pwsh
@@ -89,7 +90,7 @@ jobs:
           foreach ($header in @('common/const.h','common/mathlib.h','common/ref_params.h','common/cl_entity.h','engine/APIProxy.h')) {
             if (-not (Test-Path (Join-Path $sdk $header))) { throw "Required GoldSrc SDK header missing: $header" }
           }
-          "GT_CLIENT_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+          "GT_CLIENT_SDK_ROOT=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build GT bridge DLL (Win32)
         shell: pwsh
@@ -100,60 +101,111 @@ jobs:
           $dll = Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll'
           if (-not (Test-Path $dll)) { throw 'Bridge DLL was not generated.' }
 
-      - name: Verify PE32, exports, and ordinal layout
+      - name: Diagnose PE32, all exports, ordinals, and dependencies
         shell: pwsh
         run: |
           $dll = Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll'
-          $headers = (& $env:DUMPBIN_PATH /nologo /headers $dll | Out-String)
-          $dumpExit = $LASTEXITCODE
-          if ($dumpExit -ne 0) { throw "dumpbin /headers failed for bridge DLL (exit code $dumpExit)." }
-          if ($headers -notmatch '14C machine \(x86\)') { throw 'The bridge is not PE32/x86.' }
-
-          $dump = & $env:DUMPBIN_PATH /nologo /exports $dll
-          $dumpExit = $LASTEXITCODE
-          if ($dumpExit -ne 0) { throw "dumpbin /exports failed for bridge DLL (exit code $dumpExit)." }
+          $report = Join-Path $env:DIAG_DIR 'EXPORT_AUDIT.txt'
           $actual = @()
-          foreach ($line in $dump) {
-            if ($line -match '^\s*(\d+)\s+\d+\s+[0-9A-Fa-f]{8}\s+(.+?)\s*$') {
-              $actual += [PSCustomObject]@{ Ordinal = [int]$Matches[1]; Name = $Matches[2].Trim() }
-            }
-          }
-          $expected = Get-Content (Join-Path $env:BRIDGE_ROOT 'proxy/gt_client_exports.txt')
-          if ($actual.Count -ne 87) { throw "Expected exactly 87 exports, found $($actual.Count)." }
-          for ($i = 0; $i -lt 87; $i++) {
-            if ($actual[$i].Ordinal -ne ($i + 1) -or $actual[$i].Name -cne $expected[$i]) {
-              throw "Export mismatch at ordinal $($i + 1): got '$($actual[$i].Name)', expected '$($expected[$i])'."
-            }
-          }
-          $deps = (& $env:DUMPBIN_PATH /nologo /dependents $dll | Out-String)
-          $dumpExit = $LASTEXITCODE
-          if ($dumpExit -ne 0) { throw "dumpbin /dependents failed for bridge DLL (exit code $dumpExit)." }
-          if ($deps -match 'SDL2\.dll|vgui\.dll|steam_api\.dll') {
-            throw 'The bridge unexpectedly imports Steam/SDL/VGUI dependencies directly.'
-          }
-          'PE32/x86 confirmed. All 87 original GT export names and ordinals match.' | Set-Content -Encoding UTF8 (Join-Path $env:RUNNER_TEMP 'verification.txt')
-          $deps | Set-Content -Encoding UTF8 (Join-Path $env:RUNNER_TEMP 'dependencies.txt')
+          $issues = @()
+          if (-not (Test-Path $dll)) {
+            $issues += 'Bridge DLL was not generated.'
+          } else {
+            $headersLines = @(& $env:DUMPBIN_PATH /nologo /headers $dll 2>&1)
+            $headersExit = $LASTEXITCODE
+            $headersText = $headersLines -join "`n"
+            $headersLines | Set-Content -Encoding UTF8 (Join-Path $env:DIAG_DIR 'dumpbin_headers.txt')
+            if ($headersExit -ne 0) { $issues += "dumpbin /headers exit code: $headersExit" }
+            if ($headersText -notmatch '14C machine \(x86\)') { $issues += 'PE32/x86 machine marker not found.' }
 
-      - name: Stage installable test bundle
+            $dumpLines = @(& $env:DUMPBIN_PATH /nologo /exports $dll 2>&1)
+            $dumpExit = $LASTEXITCODE
+            $dumpLines | Set-Content -Encoding UTF8 (Join-Path $env:DIAG_DIR 'dumpbin_exports.txt')
+            Write-Host '----- RAW DUMPBIN EXPORT TABLE START -----'
+            $dumpLines | ForEach-Object { Write-Host $_ }
+            Write-Host '----- RAW DUMPBIN EXPORT TABLE END -----'
+            if ($dumpExit -ne 0) { $issues += "dumpbin /exports exit code: $dumpExit" }
+
+            foreach ($line in $dumpLines) {
+              # Accept both standard DUMPBIN rows and minor formatting variants.
+              if ($line -match '^\s*(?<ordinal>\d+)\s+(?<hint>\d+)\s+(?<rva>(?:0x)?[0-9A-Fa-f]{1,16})\s+(?<name>\S.*?)\s*$') {
+                $actual += [PSCustomObject]@{ Ordinal = [int]$Matches['ordinal']; Name = $Matches['name'].Trim(); Raw = $line }
+              }
+            }
+
+            $expected = @(Get-Content (Join-Path $env:BRIDGE_ROOT 'proxy/gt_client_exports.txt') | Where-Object { $_.Trim().Length -gt 0 })
+            $missingOrdinals = @()
+            $mismatches = @()
+            for ($i = 0; $i -lt $expected.Count; $i++) {
+              $ordinal = $i + 1
+              $match = $actual | Where-Object { $_.Ordinal -eq $ordinal } | Select-Object -First 1
+              if (-not $match) { $missingOrdinals += $ordinal }
+              elseif ($match.Name -cne $expected[$i]) { $mismatches += "ordinal $ordinal actual='$($match.Name)' expected='$($expected[$i])'" }
+            }
+            if ($actual.Count -ne 87) { $issues += "Parsed $($actual.Count) export rows; expected 87." }
+            if ($missingOrdinals.Count -gt 0) { $issues += ('Missing ordinals: ' + ($missingOrdinals -join ', ')) }
+            if ($mismatches.Count -gt 0) { $issues += ('Name mismatches: ' + ($mismatches -join '; ')) }
+
+            $depsLines = @(& $env:DUMPBIN_PATH /nologo /dependents $dll 2>&1)
+            $depsExit = $LASTEXITCODE
+            $depsLines | Set-Content -Encoding UTF8 (Join-Path $env:DIAG_DIR 'dumpbin_dependents.txt')
+            if ($depsExit -ne 0) { $issues += "dumpbin /dependents exit code: $depsExit" }
+            $depsText = $depsLines -join "`n"
+            if ($depsText -match 'SDL2\.dll|vgui\.dll|steam_api\.dll') { $issues += 'Unexpected direct SDL/VGUI/Steam dependency detected.' }
+          }
+
+          $summary = @(
+            'CS16 GT Client Bridge - diagnostic export audit',
+            "Parsed export rows: $($actual.Count)",
+            "Expected export rows: 87",
+            'Actual exports (ordinal | name):'
+          )
+          foreach ($row in ($actual | Sort-Object Ordinal)) { $summary += ("{0} | {1}" -f $row.Ordinal, $row.Name) }
+          $summary += 'Issues:'
+          if ($issues.Count -eq 0) { $summary += 'None' } else { $summary += $issues }
+          $summary | Set-Content -Encoding UTF8 $report
+          $summary | ForEach-Object { Write-Host $_ }
+
+          if ($issues.Count -eq 0) {
+            "EXPORT_AUDIT_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            "EXPORT_AUDIT_OK=false" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Warning 'Export audit has issues. The raw dumpbin data will be uploaded for diagnosis.'
+          }
+
+      - name: Stage diagnostic artifact even when export audit fails
+        if: always()
         shell: pwsh
         run: |
-          $stage = Join-Path $env:RUNNER_TEMP 'gt-client-bridge-artifact'
+          $stage = Join-Path $env:RUNNER_TEMP 'gt-client-bridge-diagnostic-artifact'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item (Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll') $stage
-          Copy-Item (Join-Path $env:BRIDGE_ROOT 'input/client_gt.dll') (Join-Path $stage 'client_gt.dll')
-          Copy-Item (Join-Path $env:BRIDGE_ROOT 'docs/README_INSTALL_FA.txt') $stage
-          Copy-Item (Join-Path $env:RUNNER_TEMP 'verification.txt') $stage
-          Copy-Item (Join-Path $env:RUNNER_TEMP 'dependencies.txt') $stage
-          $hashes = @()
-          foreach ($file in @('client.dll','client_gt.dll')) {
-            $hashes += (Get-FileHash -Algorithm SHA256 (Join-Path $stage $file)).Hash + '  ' + $file
+          if ($env:BRIDGE_ROOT) {
+            $dll = Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll'
+            $original = Join-Path $env:BRIDGE_ROOT 'input/client_gt.dll'
+            if (Test-Path $dll) { Copy-Item $dll $stage }
+            if (Test-Path $original) { Copy-Item $original (Join-Path $stage 'client_gt.dll') }
           }
-          $hashes | Set-Content -Encoding ASCII (Join-Path $stage 'SHA256SUMS.txt')
+          if ($env:DIAG_DIR -and (Test-Path $env:DIAG_DIR)) {
+            Copy-Item (Join-Path $env:DIAG_DIR '*') $stage -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Get-ChildItem $stage -File -ErrorAction SilentlyContinue)) {
+            'No DLL was created. Inspect the preceding build log.' | Set-Content (Join-Path $stage 'NO_DLL_CREATED.txt')
+          }
 
-      - name: Upload GT bridge preview
+      - name: Upload GT bridge diagnostic artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gt-client-bridge-x86-preview
-          path: ${{ runner.temp }}/gt-client-bridge-artifact/**
+          name: gt-client-bridge-diagnostics
+          path: ${{ runner.temp }}/gt-client-bridge-diagnostic-artifact/**
           if-no-files-found: error
           retention-days: 14
+
+      - name: Fail the run if ABI/export verification did not pass
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:EXPORT_AUDIT_OK -ne 'true') {
+            throw 'The GT client export audit did not pass. Download gt-client-bridge-diagnostics and inspect EXPORT_AUDIT.txt before attempting installation.'
+          }
+          Write-Host 'All 87 GT client exports and ordinals passed verification.'
