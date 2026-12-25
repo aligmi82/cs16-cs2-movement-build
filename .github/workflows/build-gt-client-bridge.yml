@@ -17,6 +17,9 @@ jobs:
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
 
+      # Do not run `dumpbin /?` as a probe: some MSVC toolset builds return a
+      # non-zero exit code for the help switch even when the executable works.
+      # The real PE inspection below is the actual execution test.
       - name: Locate MSVC dumpbin for x86 verification
         shell: pwsh
         run: |
@@ -40,10 +43,8 @@ jobs:
           }
           $dumpbin = $dumpbinCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $dumpbin) { throw 'dumpbin.exe for x86 was not found in the installed MSVC toolsets.' }
-          & $dumpbin /? | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw 'dumpbin.exe was found but could not be executed.' }
           "DUMPBIN_PATH=$dumpbin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Using dumpbin: $dumpbin"
+          Write-Host "Located MSVC dumpbin: $dumpbin"
 
       - name: Extract Stage 8 bridge package and verify original client input
         shell: pwsh
@@ -57,6 +58,8 @@ jobs:
           $original = Join-Path $bridgeRoot 'input/client_gt.dll'
           if (-not (Test-Path $original)) { throw 'Original GT client input missing from Stage 8 package.' }
           $headers = (& $env:DUMPBIN_PATH /nologo /headers $original | Out-String)
+          $dumpExit = $LASTEXITCODE
+          if ($dumpExit -ne 0) { throw "dumpbin /headers failed for original client (exit code $dumpExit)." }
           if ($headers -notmatch '14C machine \(x86\)') { throw 'Original GT client input is not a 32-bit x86 PE DLL.' }
           $originalHash = (Get-FileHash -Algorithm SHA256 $original).Hash
           $expectedOriginalHash = '733D4B48A64991D2CD2A60C20D99F72B6533CC401C47F97CC0E6073BD482B6DC'
@@ -101,9 +104,14 @@ jobs:
         shell: pwsh
         run: |
           $dll = Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll'
-          $headers = (& dumpbin /nologo /headers $dll | Out-String)
+          $headers = (& $env:DUMPBIN_PATH /nologo /headers $dll | Out-String)
+          $dumpExit = $LASTEXITCODE
+          if ($dumpExit -ne 0) { throw "dumpbin /headers failed for bridge DLL (exit code $dumpExit)." }
           if ($headers -notmatch '14C machine \(x86\)') { throw 'The bridge is not PE32/x86.' }
+
           $dump = & $env:DUMPBIN_PATH /nologo /exports $dll
+          $dumpExit = $LASTEXITCODE
+          if ($dumpExit -ne 0) { throw "dumpbin /exports failed for bridge DLL (exit code $dumpExit)." }
           $actual = @()
           foreach ($line in $dump) {
             if ($line -match '^\s*(\d+)\s+\d+\s+[0-9A-Fa-f]{8}\s+(.+?)\s*$') {
@@ -118,6 +126,8 @@ jobs:
             }
           }
           $deps = (& $env:DUMPBIN_PATH /nologo /dependents $dll | Out-String)
+          $dumpExit = $LASTEXITCODE
+          if ($dumpExit -ne 0) { throw "dumpbin /dependents failed for bridge DLL (exit code $dumpExit)." }
           if ($deps -match 'SDL2\.dll|vgui\.dll|steam_api\.dll') {
             throw 'The bridge unexpectedly imports Steam/SDL/VGUI dependencies directly.'
           }
