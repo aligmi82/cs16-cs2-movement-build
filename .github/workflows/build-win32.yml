@@ -1,4 +1,4 @@
-name: CS16 CS2-inspired Win32 build
+name: CS16 CS2-inspired Win32 build — Stage 7
 
 on:
   workflow_dispatch:
@@ -20,9 +20,9 @@ jobs:
       - name: Reassemble and extract source workspace
         shell: pwsh
         run: |
-          $parts = @(Get-ChildItem -Path $env:GITHUB_WORKSPACE -File | Where-Object { $_.Name -match '^CS16_CS2_Stage5_Win32_Workspace\.zip\.part\d{3}$' } | Sort-Object Name)
+          $parts = @(Get-ChildItem -Path $env:GITHUB_WORKSPACE -File | Where-Object { $_.Name -match '^CS16_CS2_Stage7_Win32_Workspace\.zip\.part\d{3}$' } | Sort-Object Name)
           if ($parts.Count -lt 2) { throw "Expected split source archive parts in repository root; found $($parts.Count)." }
-          $archive = Join-Path $env:RUNNER_TEMP 'CS16_CS2_Stage5_Win32_Workspace.zip'
+          $archive = Join-Path $env:RUNNER_TEMP 'CS16_CS2_Stage7_Win32_Workspace.zip'
           $output = [IO.File]::Open($archive, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
           try {
             foreach ($part in $parts) {
@@ -31,12 +31,12 @@ jobs:
             }
           } finally { $output.Dispose() }
           $actualHash = (Get-FileHash -Algorithm SHA256 $archive).Hash
-          $expectedHash = 'F10FF694E46071953AD5F50AE62D0DB007D20FE6DEF7F204E14F042643205E48'
+          $expectedHash = 'F4EFC4EA8AE55FFA125BBD77FA4CBA37328865AFEF110BB2127C530141362726'
           if ($actualHash -ne $expectedHash) { throw 'Reassembled source ZIP SHA256 mismatch.' }
-          $dest = Join-Path $env:RUNNER_TEMP 'cs16-stage5-client'
+          $dest = Join-Path $env:RUNNER_TEMP 'cs16-stage7-client'
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
           Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
-          $root = Join-Path $dest 'CS16_CS2_Stage5_Win32_Workspace'
+          $root = Join-Path $dest 'CS16_CS2_Stage7_Win32_Workspace'
           if (-not (Test-Path (Join-Path $root 'client/cs16cldll.sln'))) { throw 'Client solution missing in source archive.' }
           "CS16_ROOT=$root" >> $env:GITHUB_ENV
 
@@ -88,7 +88,7 @@ jobs:
           if (Test-Path $resources) { Copy-Item -LiteralPath $resources -Destination (Join-Path $stage 'resource') -Recurse -Force }
           @'
           PREVIEW BUILD ONLY — DO NOT INSTALL OVER YOUR GT CLIENT YET.
-          This build comes from the Steam GoldSrc replacement client source.
+          This build comes from the Steam GoldSrc replacement client source with Stage 7 duck blend. This remains a preview build.
           That source exports the standard 44 GoldSrc client entry points.
           The user's original GT client.dll was measured with 87 exports,
           including 43 extra exports. Compatibility with those GT-specific
@@ -100,7 +100,7 @@ jobs:
       - name: Upload client artifact
         uses: actions/upload-artifact@v4
         with:
-          name: client-win32-preview
+          name: client-win32-stage7-preview
           path: ${{ runner.temp }}/client-artifact/**
           if-no-files-found: error
           retention-days: 7
@@ -118,9 +118,9 @@ jobs:
       - name: Reassemble and extract source workspace
         shell: pwsh
         run: |
-          $parts = @(Get-ChildItem -Path $env:GITHUB_WORKSPACE -File | Where-Object { $_.Name -match '^CS16_CS2_Stage5_Win32_Workspace\.zip\.part\d{3}$' } | Sort-Object Name)
+          $parts = @(Get-ChildItem -Path $env:GITHUB_WORKSPACE -File | Where-Object { $_.Name -match '^CS16_CS2_Stage7_Win32_Workspace\.zip\.part\d{3}$' } | Sort-Object Name)
           if ($parts.Count -lt 2) { throw "Expected split source archive parts in repository root; found $($parts.Count)." }
-          $archive = Join-Path $env:RUNNER_TEMP 'CS16_CS2_Stage5_Win32_Workspace.zip'
+          $archive = Join-Path $env:RUNNER_TEMP 'CS16_CS2_Stage7_Win32_Workspace.zip'
           $output = [IO.File]::Open($archive, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
           try {
             foreach ($part in $parts) {
@@ -129,12 +129,12 @@ jobs:
             }
           } finally { $output.Dispose() }
           $actualHash = (Get-FileHash -Algorithm SHA256 $archive).Hash
-          $expectedHash = 'F10FF694E46071953AD5F50AE62D0DB007D20FE6DEF7F204E14F042643205E48'
+          $expectedHash = 'F4EFC4EA8AE55FFA125BBD77FA4CBA37328865AFEF110BB2127C530141362726'
           if ($actualHash -ne $expectedHash) { throw 'Reassembled source ZIP SHA256 mismatch.' }
-          $dest = Join-Path $env:RUNNER_TEMP 'cs16-stage5-server'
+          $dest = Join-Path $env:RUNNER_TEMP 'cs16-stage7-server'
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
           Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
-          $root = Join-Path $dest 'CS16_CS2_Stage5_Win32_Workspace'
+          $root = Join-Path $dest 'CS16_CS2_Stage7_Win32_Workspace'
           if (-not (Test-Path (Join-Path $root 'server/msvc/ReGameDLL.sln'))) { throw 'ReGameDLL solution missing in source archive.' }
           "CS16_ROOT=$root" >> $env:GITHUB_ENV
 
@@ -167,7 +167,7 @@ jobs:
           Copy-Item -LiteralPath $dll -Destination $stage
           @'
           PREVIEW BUILD ONLY — DO NOT INSTALL OVER YOUR GT mp.dll YET.
-          This is a ReGameDLL replacement GameDLL. It is not the original
+          This is a ReGameDLL replacement GameDLL with Stage 7 duck blend. It is not the original
           Counter-Strike GT GameDLL. Plugin compatibility and GT-specific
           runtime compatibility have not been demonstrated. Test only in a
           copied game/server folder.
@@ -177,7 +177,7 @@ jobs:
       - name: Upload GameDLL artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mp-win32-preview
+          name: mp-win32-stage7-preview
           path: ${{ runner.temp }}/server-artifact/**
           if-no-files-found: error
           retention-days: 7
