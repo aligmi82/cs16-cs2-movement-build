@@ -188,7 +188,7 @@ jobs:
               continue
             }
             if ($actualByOrdinal[$ordinal] -cne $expected[$ordinal - 1]) {
-              $mismatches.Add("Ordinal $ordinal: got '$($actualByOrdinal[$ordinal])'; expected '$($expected[$ordinal - 1])'.")
+              $mismatches.Add("Ordinal ${ordinal}: got '$($actualByOrdinal[$ordinal])'; expected '$($expected[$ordinal - 1])'.")
             }
           }
           if ($actualByOrdinal.Count -ne 87) { $mismatches.Add("Expected 87 named exports, found $($actualByOrdinal.Count).") }
