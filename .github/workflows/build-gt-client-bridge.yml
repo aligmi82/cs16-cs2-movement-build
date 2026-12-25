@@ -1,0 +1,121 @@
+name: CS16 GT client bridge (Win32)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-gt-client-bridge:
+    name: Build ABI-preserving GT client bridge (x86)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Extract Stage 8 bridge package and verify original client input
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'CS16_CS2_Stage8_GTClientBridge.zip'
+          if (-not (Test-Path $bundle)) { throw 'CS16_CS2_Stage8_GTClientBridge.zip is missing from repository root.' }
+          $dest = Join-Path $env:RUNNER_TEMP 'cs16-stage8-bridge'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Expand-Archive -LiteralPath $bundle -DestinationPath $dest -Force
+          $bridgeRoot = Join-Path $dest 'CS16_CS2_Stage8_GTClientBridge'
+          $original = Join-Path $bridgeRoot 'input/client_gt.dll'
+          if (-not (Test-Path $original)) { throw 'Original GT client input missing from Stage 8 package.' }
+          $headers = (& dumpbin /nologo /headers $original | Out-String)
+          if ($headers -notmatch '14C machine \(x86\)') { throw 'Original GT client input is not a 32-bit x86 PE DLL.' }
+          $originalHash = (Get-FileHash -Algorithm SHA256 $original).Hash
+          $expectedOriginalHash = '733D4B48A64991D2CD2A60C20D99F72B6533CC401C47F97CC0E6073BD482B6DC'
+          if ($originalHash -ne $expectedOriginalHash) { throw 'Original GT client hash mismatch.' }
+          "BRIDGE_ROOT=$bridgeRoot" >> $env:GITHUB_ENV
+
+      - name: Reassemble and verify the Stage 7 source headers
+        shell: pwsh
+        run: |
+          $parts = @(Get-ChildItem -Path $env:GITHUB_WORKSPACE -File | Where-Object { $_.Name -match '^CS16_CS2_Stage7_Win32_Workspace\.zip\.part\d{3}$' } | Sort-Object Name)
+          if ($parts.Count -ne 2) { throw "Expected the two Stage 7 workspace parts in repository root; found $($parts.Count)." }
+          $archive = Join-Path $env:RUNNER_TEMP 'CS16_CS2_Stage7_Win32_Workspace.zip'
+          $output = [IO.File]::Open($archive, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+          try {
+            foreach ($part in $parts) {
+              $input = [IO.File]::OpenRead($part.FullName)
+              try { $input.CopyTo($output) } finally { $input.Dispose() }
+            }
+          } finally { $output.Dispose() }
+          $actualHash = (Get-FileHash -Algorithm SHA256 $archive).Hash
+          $expectedHash = 'F4EFC4EA8AE55FFA125BBD77FA4CBA37328865AFEF110BB2127C530141362726'
+          if ($actualHash -ne $expectedHash) { throw 'Stage 7 source workspace SHA256 mismatch.' }
+          $dest = Join-Path $env:RUNNER_TEMP 'cs16-gt-client-sdk'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+          $sdk = Join-Path $dest 'CS16_CS2_Stage7_Win32_Workspace/client'
+          foreach ($header in @('common/const.h','common/mathlib.h','common/ref_params.h','common/cl_entity.h','engine/APIProxy.h')) {
+            if (-not (Test-Path (Join-Path $sdk $header))) { throw "Required GoldSrc SDK header missing: $header" }
+          }
+          "GT_CLIENT_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+
+      - name: Build GT bridge DLL (Win32)
+        shell: pwsh
+        run: |
+          $project = Join-Path $env:BRIDGE_ROOT 'proxy/gt_client_proxy.vcxproj'
+          msbuild $project /m /nologo /v:minimal /p:Configuration=Release /p:Platform=Win32 /p:GTClientSdkRoot="$env:GT_CLIENT_SDK_ROOT"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll'
+          if (-not (Test-Path $dll)) { throw 'Bridge DLL was not generated.' }
+
+      - name: Verify PE32, exports, and ordinal layout
+        shell: pwsh
+        run: |
+          $dll = Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll'
+          $headers = (& dumpbin /nologo /headers $dll | Out-String)
+          if ($headers -notmatch '14C machine \(x86\)') { throw 'The bridge is not PE32/x86.' }
+          $dump = & dumpbin /nologo /exports $dll
+          $actual = @()
+          foreach ($line in $dump) {
+            if ($line -match '^\s*(\d+)\s+\d+\s+[0-9A-Fa-f]{8}\s+(.+?)\s*$') {
+              $actual += [PSCustomObject]@{ Ordinal = [int]$Matches[1]; Name = $Matches[2].Trim() }
+            }
+          }
+          $expected = Get-Content (Join-Path $env:BRIDGE_ROOT 'proxy/gt_client_exports.txt')
+          if ($actual.Count -ne 87) { throw "Expected exactly 87 exports, found $($actual.Count)." }
+          for ($i = 0; $i -lt 87; $i++) {
+            if ($actual[$i].Ordinal -ne ($i + 1) -or $actual[$i].Name -cne $expected[$i]) {
+              throw "Export mismatch at ordinal $($i + 1): got '$($actual[$i].Name)', expected '$($expected[$i])'."
+            }
+          }
+          $deps = (& dumpbin /nologo /dependents $dll | Out-String)
+          if ($deps -match 'SDL2\.dll|vgui\.dll|steam_api\.dll') {
+            throw 'The bridge unexpectedly imports Steam/SDL/VGUI dependencies directly.'
+          }
+          'PE32/x86 confirmed. All 87 original GT export names and ordinals match.' | Set-Content -Encoding UTF8 (Join-Path $env:RUNNER_TEMP 'verification.txt')
+          $deps | Set-Content -Encoding UTF8 (Join-Path $env:RUNNER_TEMP 'dependencies.txt')
+
+      - name: Stage installable test bundle
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'gt-client-bridge-artifact'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item (Join-Path $env:BRIDGE_ROOT 'proxy/artifacts/client.dll') $stage
+          Copy-Item (Join-Path $env:BRIDGE_ROOT 'input/client_gt.dll') (Join-Path $stage 'client_gt.dll')
+          Copy-Item (Join-Path $env:BRIDGE_ROOT 'docs/README_INSTALL_FA.txt') $stage
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'verification.txt') $stage
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'dependencies.txt') $stage
+          $hashes = @()
+          foreach ($file in @('client.dll','client_gt.dll')) {
+            $hashes += (Get-FileHash -Algorithm SHA256 (Join-Path $stage $file)).Hash + '  ' + $file
+          }
+          $hashes | Set-Content -Encoding ASCII (Join-Path $stage 'SHA256SUMS.txt')
+
+      - name: Upload GT bridge preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: gt-client-bridge-x86-preview
+          path: ${{ runner.temp }}/gt-client-bridge-artifact/**
+          if-no-files-found: error
+          retention-days: 14
