@@ -1,0 +1,104 @@
+name: Build CS2 GT native viewmodel ASI (Win32)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'CS16_CS2_Stage9_NativeASI.zip'
+      - '.github/workflows/build-cs2-gt-viewmodel.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize MSVC x86 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Extract Stage 9 source package
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'CS16_CS2_Stage9_NativeASI.zip'
+          if (-not (Test-Path $bundle)) { throw 'CS16_CS2_Stage9_NativeASI.zip is missing from repository root.' }
+          $srcRoot = Join-Path $env:RUNNER_TEMP 'cs16-stage9-nativeasi'
+          if (Test-Path $srcRoot) { Remove-Item $srcRoot -Recurse -Force }
+          Expand-Archive -LiteralPath $bundle -DestinationPath $srcRoot -Force
+          $source = Join-Path $srcRoot 'src/cs2_gt_viewmodel.cpp'
+          if (-not (Test-Path $source)) { throw "Source file missing: $source" }
+          "STAGE9_SOURCE=$source" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Compile native Win32 ASI
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'stage9-output'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          $object = Join-Path $outDir 'cs2_gt_viewmodel.obj'
+          $asi = Join-Path $outDir 'cs2_gt_viewmodel.asi'
+          & cl.exe /nologo /c /O2 /MT /EHsc /std:c++17 /W4 /DWIN32 /D_WINDOWS /D_CRT_SECURE_NO_WARNINGS "/Fo$object" "$env:STAGE9_SOURCE"
+          if ($LASTEXITCODE -ne 0) { throw "MSVC compilation failed with exit code $LASTEXITCODE" }
+          & link.exe /nologo /DLL /MACHINE:X86 /SUBSYSTEM:WINDOWS "/OUT:$asi" "$object" kernel32.lib
+          if ($LASTEXITCODE -ne 0) { throw "Win32 link failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path $asi)) { throw 'ASI output was not created.' }
+
+          $bytes = [System.IO.File]::ReadAllBytes($asi)
+          if ($bytes.Length -lt 256 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw 'Output is not a valid PE image.' }
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x00004550) { throw 'Invalid PE signature.' }
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          $optionalMagic = [BitConverter]::ToUInt16($bytes, $pe + 24)
+          $characteristics = [BitConverter]::ToUInt16($bytes, $pe + 22)
+          if ($machine -ne 0x014c -or $optionalMagic -ne 0x010b -or (($characteristics -band 0x2000) -eq 0)) {
+            throw ('Output is not a Win32 DLL/ASI (machine=0x{0:X4}, optional=0x{1:X4}, characteristics=0x{2:X4})' -f $machine,$optionalMagic,$characteristics)
+          }
+          Write-Host 'Verified PE32 x86 DLL-style ASI.'
+          Get-FileHash $asi -Algorithm SHA256 | Format-List | Out-String | Write-Host
+
+      - name: Package ASI and installation notes
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'stage9-output'
+          $readme = Join-Path $outDir 'INSTALL_FA.txt'
+          @'
+          CS 1.6 GT - CS2-inspired native viewmodel plugin (prototype)
+
+          FILE:
+            cs2_gt_viewmodel.asi
+
+          INSTALL (TEST COPY ONLY):
+            1. Keep the original GT client as cstrike\\cl_dlls\\client.dll.
+            2. Do not use the Stage 8 proxy bridge or renamed client_gt.dll.
+            3. Keep the original GT mp.dll.
+            4. Keep client_save_loader.asi and client_save.dll enabled for this test.
+            5. Copy cs2_gt_viewmodel.asi to the game root, beside the existing .asi files.
+            6. Launch the game and check cs2_gt_viewmodel.log in the game root.
+
+          Console cvars after successful initialization:
+            cs2_vm_bob 1.0
+            cs2_vm_lean 1.0
+            cs2_vm_lag 1.0
+
+          Safety:
+            - This is a prototype for the exact GT client build fingerprinted in the source.
+            - If the expected timestamp/RVAs/prologues differ, the plugin refuses to patch.
+            - It patches two client function entry points in memory only; no game DLL on disk is modified.
+            - It changes viewmodel animation only. It does NOT yet change player physics, crouch collision, or world/viewmodel FOV.
+            - Test only in a separate copy of the game. Restore the original files by removing the ASI.
+          '@ | Set-Content -LiteralPath $readme -Encoding utf8
+          $artifactZip = Join-Path $env:RUNNER_TEMP 'cs2-gt-viewmodel-asi-x86.zip'
+          Compress-Archive -LiteralPath (Join-Path $outDir 'cs2_gt_viewmodel.asi'), $readme -DestinationPath $artifactZip -Force
+          "ARTIFACT_ZIP=$artifactZip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload Win32 ASI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs2-gt-viewmodel-asi-x86
+          path: ${{ runner.temp }}/cs2-gt-viewmodel-asi-x86.zip
+          if-no-files-found: error
+          retention-days: 14
